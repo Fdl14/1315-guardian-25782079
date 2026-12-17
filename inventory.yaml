@@ -1,0 +1,28 @@
+all:
+  vars:
+    ansible_network_os: cisco.ios.ios
+    ansible_connection: network_cli
+    ansible_user: admin
+    ansible_ssh_pass: cisco
+    ansible_become: yes
+    ansible_become_method: enable
+    ansible_become_pass: cisco
+  children:
+    routers:
+      hosts:
+        R1:
+          ansible_host: 192.168.79.1
+    switches:
+      hosts:
+        CORE:
+          ansible_host: 192.168.79.2
+        S1:
+          ansible_host: 192.168.79.3
+        S2:
+          ansible_host: 192.168.79.4
+        S3:
+          ansible_host: 192.168.79.5
+        S4:
+          ansible_host: 192.168.79.6
+        S5:
+          ansible_host: 192.168.79.7

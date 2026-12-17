@@ -1,71 +1,80 @@
 ---
-- name: Terapkan Kebijakan Golden State untuk Router
+- name: Golden State - Routers
   hosts: routers
   gather_facts: false
   vars_files:
     - desired_state.yaml
   tasks:
-    - name: "[GS-01] Atur hostname router sesuai identitas"
-      cisco.ios.ios_config:
-        lines:
-          - "hostname {{ inventory_hostname }}-{{ npm_xyz }}"
-      notify: Simpan Konfigurasi Berjalan
+    - name: Set hostname
+      cisco.ios.ios_hostname:
+        config:
+          hostname: "{{ inventory_hostname }}-{{ npm_xyz }}"
+      notify: Save Running Config
 
-    - name: "[GS-02] Atur server syslog pada router"
+    - name: Configure short-form syslog server
       cisco.ios.ios_config:
         lines:
           - "logging host {{ syslog_server }}"
-      notify: Simpan Konfigurasi Berjalan
+      notify: Save Running Config
 
-    - name: "[GS-03] Pastikan antarmuka loopback aktif (up)"
+    - name: Ensure critical loopback is up
       cisco.ios.ios_interfaces:
         config:
           - name: "{{ router_policy.loopback.name }}"
             enabled: true
         state: merged
-      notify: Simpan Konfigurasi Berjalan
+      notify: Save Running Config
 
-    - name: "[GS-03] Atur alamat IP dan deskripsi loopback"
-      cisco.ios.ios_config:
-        parents: "interface {{ router_policy.loopback.name }}"
-        lines:
-          - "ip address {{ router_policy.loopback.ip }} {{ router_policy.loopback.mask }}"
-          - "description {{ router_policy.loopback.description }}"
-      notify: Simpan Konfigurasi Berjalan
+    - name: Configure loopback IP and description
+      cisco.ios.ios_l3_interfaces:
+        config:
+          - name: "{{ router_policy.loopback.name }}"
+            ipv4:
+              - address: "{{ router_policy.loopback.ip }} {{ router_policy.loopback.mask }}"
+        state: merged
+      notify: Save Running Config
+
+    - name: Set loopback description
+      cisco.ios.ios_interfaces:
+        config:
+          - name: "{{ router_policy.loopback.name }}"
+            description: "{{ router_policy.loopback.description }}"
+        state: merged
+      notify: Save Running Config
 
   handlers:
-    - name: Simpan Konfigurasi Berjalan
-      cisco.ios.ios_command:
-        commands:
-          - write memory
+    - name: Save Running Config
+      cisco.ios.ios_config:
+        save_when: always
 
-- name: Terapkan Kebijakan Golden State untuk Switch
+- name: Golden State - Switches
   hosts: switches
   gather_facts: false
   vars_files:
     - desired_state.yaml
   tasks:
-    - name: "[GS-01] Atur hostname switch sesuai identitas"
-      cisco.ios.ios_config:
-        lines:
-          - "hostname {{ inventory_hostname }}-{{ npm_xyz }}"
-      notify: Simpan Konfigurasi Berjalan
+    - name: Set hostname
+      cisco.ios.ios_hostname:
+        config:
+          hostname: "{{ inventory_hostname }}-{{ npm_xyz }}"
+      notify: Save Running Config
 
-    - name: "[GS-02] Atur server syslog pada switch"
+    - name: Configure short-form syslog server
       cisco.ios.ios_config:
         lines:
           - "logging host {{ syslog_server }}"
-      notify: Simpan Konfigurasi Berjalan
+      notify: Save Running Config
 
-    - name: "[GS-04] Atur VLAN kritis dan namanya"
-      cisco.ios.ios_config:
-        parents: "vlan {{ switch_policy.critical_vlan.id }}"
-        lines:
-          - "name {{ switch_policy.critical_vlan.name }}"
-      notify: Simpan Konfigurasi Berjalan
+    - name: Ensure critical VLAN exists with expected name
+      cisco.ios.ios_vlans:
+        config:
+          - vlan_id: "{{ switch_policy.critical_vlan.id }}"
+            name: "{{ switch_policy.critical_vlan.name }}"
+            state: active
+        state: merged
+      notify: Save Running Config
 
   handlers:
-    - name: Simpan Konfigurasi Berjalan
-      cisco.ios.ios_command:
-        commands:
-          - write memory
+    - name: Save Running Config
+      cisco.ios.ios_config:
+        save_when: always

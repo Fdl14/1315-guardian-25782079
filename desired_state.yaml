@@ -1,17 +1,14 @@
 npm_xyz: "079"
-syslog_server: "192.168.79.10"
-
+syslog_server: 192.168.79.10
 guardian:
   poll_interval: 15
   max_heal_attempts: 3
-
 router_policy:
   loopback:
     name: Loopback79
     ip: 10.79.79.1
     mask: 255.255.255.255
     description: PROTECTED_BY_GUARDIAN_079
-
 switch_policy:
   critical_vlan:
     id: 579
