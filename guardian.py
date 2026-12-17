@@ -9,273 +9,332 @@ import yaml
 from netmiko import ConnectHandler
 
 INVENTORY_FILE = "inventory.yaml"
-STATE_FILE = "desired_state.yaml"
-PLAYBOOK = "deploy_golden.yaml"
+DESIRED_FILE = "desired_state.yaml"
+PLAYBOOK = "deploy_golden.yaml"  # Bisa di-override saat uji eskalasi Task 5
 
 
-def muat_yaml(path):
-    with open(path, "r", encoding="utf-8") as f:
+def load_yaml(path):
+    with open(path, "r") as f:
         return yaml.safe_load(f)
 
 
-def uraikan_inventaris(data_inv):
-    daftar_perangkat = []
-    bawaan = data_inv.get("all", {}).get("vars", {})
-    grup_anak = data_inv.get("all", {}).get("children", {})
-    for nama_grup, cfg_grup in grup_anak.items():
-        peran = "router" if "router" in nama_grup else "switch"
-        var_grup = {**bawaan, **cfg_grup.get("vars", {})}
-        for nama_dev, cfg_dev in (cfg_grup.get("hosts") or {}).items():
-            cfg = {**var_grup, **(cfg_dev or {})}
-            daftar_perangkat.append({
-                "name": nama_dev,
-                "role": peran,
-                "ip": cfg.get("ansible_host"),
+def parse_inventory(inv_data):
+    """Membaca inventory.yaml (format Ansible YAML atau list sederhana)."""
+    devices = []
+
+    def extract_group(group_name, group_dict, role_hint):
+        hosts = group_dict.get("hosts", {}) if isinstance(group_dict, dict) else {}
+        g_vars = group_dict.get("vars", {}) if isinstance(group_dict, dict) else {}
+        all_vars = inv_data.get("all", {}).get("vars", {})
+
+        for name, h_vars in (hosts or {}).items():
+            h_vars = h_vars or {}
+            merged = {**all_vars, **g_vars, **h_vars}
+            host_ip = merged.get("ansible_host", name)
+            username = merged.get("ansible_user", merged.get("username", "admin"))
+            password = str(merged.get("ansible_password", merged.get("password", "")))
+            secret = str(merged.get("ansible_become_password", merged.get("secret", password)))
+            role = "router" if ("router" in group_name.lower() or "router" in role_hint) else "switch"
+            devices.append({
+                "name": name,
+                "role": role,
                 "netmiko": {
                     "device_type": "cisco_ios",
-                    "host": cfg.get("ansible_host"),
-                    "username": cfg.get("ansible_user"),
-                    "password": cfg.get("ansible_ssh_pass"),
-                    "secret": cfg.get("ansible_become_pass", cfg.get("ansible_ssh_pass")),
+                    "host": host_ip,
+                    "username": username,
+                    "password": password,
+                    "secret": secret,
+                    "conn_timeout": 10,
                 },
             })
-    return daftar_perangkat
+
+    if "all" in inv_data and isinstance(inv_data["all"], dict):
+        children = inv_data["all"].get("children", {})
+        for g_name, g_data in (children or {}).items():
+            extract_group(g_name, g_data, g_name.lower())
+    elif "devices" in inv_data:
+        for d in inv_data["devices"]:
+            devices.append({
+                "name": d["name"],
+                "role": d.get("role", "router" if d["name"].upper().startswith("R") else "switch"),
+                "netmiko": {
+                    "device_type": d.get("device_type", "cisco_ios"),
+                    "host": d["host"],
+                    "username": d["username"],
+                    "password": str(d["password"]),
+                    "secret": str(d.get("secret", d["password"])),
+                    "conn_timeout": 10,
+                },
+            })
+    return devices
 
 
-def cek_hostname(prompt, nama_dev, xyz):
-    diharapkan = f"{nama_dev}-{xyz}"
-    prompt_bersih = prompt.strip().rstrip("#>").strip()
-    status = "COMPLIANT" if prompt_bersih == diharapkan else "DRIFT"
-    aktual = prompt_bersih if status == "COMPLIANT" else f"diubah menjadi {prompt_bersih}"
-    return "GS-01", "hostname", diharapkan, aktual, status
+# --- 4 FUNGSI CHECK (GS-01 s.d. GS-04) ---
+def check_hostname(name, prompt, xyz):
+    expected = f"{name}-{xyz}"
+    actual = prompt.strip().rstrip("#>")
+    status = "COMPLIANT" if actual == expected else "DRIFT"
+    return {
+        "code": "GS-01",
+        "item": "hostname",
+        "expected": expected,
+        "actual": actual,
+        "status": status,
+    }
 
 
-def cek_syslog(running_cfg, ip_syslog):
-    diharapkan = f"logging host {ip_syslog}"
-    ditemukan = any(baris.strip() == diharapkan for baris in running_cfg.splitlines())
-    status = "COMPLIANT" if ditemukan else "DRIFT"
-    aktual = diharapkan if ditemukan else "tidak ada (missing)"
-    return "GS-02", "syslog", diharapkan, aktual, status
+def check_syslog(syslog_out, nac_ip):
+    expected = f"logging host {nac_ip}"
+    if nac_ip in syslog_out and "logging" in syslog_out:
+        actual = "present"
+        status = "COMPLIANT"
+    else:
+        actual = "missing"
+        status = "DRIFT"
+    return {
+        "code": "GS-02",
+        "item": "syslog",
+        "expected": expected,
+        "actual": actual,
+        "status": status,
+    }
 
 
-def cek_loopback(conn, cfg_lp):
-    nama_lp = cfg_lp["name"]
-    ip_harap = cfg_lp["ip"]
-    desc_harap = cfg_lp["description"]
-    diharapkan = f"aktif (up) + {ip_harap} + {desc_harap}"
+def check_loopback(lo_out, lo_cfg):
+    lo_name = lo_cfg["name"]
+    lo_ip = lo_cfg["ip"]
+    lo_desc = lo_cfg["description"]
+    expected = f"up + {lo_ip} + {lo_desc}"
 
-    out_intf = conn.send_command(f"show interfaces {nama_lp}")
-    out_cfg = conn.send_command(f"show running-config interface {nama_lp}")
+    if "Invalid input" in lo_out or not lo_out.strip():
+        return {"code": "GS-03", "item": lo_name, "expected": expected, "actual": "missing", "status": "DRIFT"}
 
-    admin_down = "administratively down" in out_intf.lower()
-    status_up = ("line protocol is up" in out_intf.lower() or "is up" in out_intf.lower()) and not admin_down
-    ada_ip = bool(re.search(rf"\bip address\s+{re.escape(ip_harap)}\b", out_cfg))
-    cocok_desc = re.search(r"^\s*description\s+(.+)$", out_cfg, re.MULTILINE)
-    desc_aktual = cocok_desc.group(1).strip() if cocok_desc else "tidak ada (missing)"
+    is_down = "administratively down" in lo_out.lower() or "line protocol is down" in lo_out.lower()
+    has_ip = lo_ip in lo_out
+    has_desc = lo_desc in lo_out
 
-    if admin_down:
-        return "GS-03", nama_lp, diharapkan, "shutdown", "DRIFT"
-    if not status_up:
-        return "GS-03", nama_lp, diharapkan, "down", "DRIFT"
-    if not ada_ip:
-        return "GS-03", nama_lp, diharapkan, "IP tidak ditemukan", "DRIFT"
-    if desc_aktual != desc_harap:
-        return "GS-03", nama_lp, diharapkan, f"deskripsi={desc_aktual}", "DRIFT"
-    return "GS-03", nama_lp, diharapkan, "OK", "COMPLIANT"
+    if is_down:
+        actual, status = "shutdown", "DRIFT"
+    elif not has_ip:
+        actual, status = "ip_mismatch", "DRIFT"
+    elif not has_desc:
+        m = re.search(r"Description:\s*(.+)", lo_out)
+        actual = f"desc={m.group(1).strip()}" if m else "desc_missing"
+        status = "DRIFT"
+    else:
+        actual, status = "OK", "COMPLIANT"
 
-
-def cek_vlan(conn, cfg_vlan):
-    vid = int(cfg_vlan["id"])
-    nama_harap = cfg_vlan["name"]
-    diharapkan = nama_harap
-    out = conn.send_command(f"show vlan id {vid}")
-    baris_cocok = [ln.strip() for ln in out.splitlines() if re.match(rf"^\s*{vid}\s+", ln)]
-    if not baris_cocok:
-        return "GS-04", f"VLAN {vid}", diharapkan, "tidak ada (missing)", "DRIFT"
-    bagian = baris_cocok[0].split()
-    nama_aktual = bagian[1] if len(bagian) >= 2 else "tidak ada (missing)"
-    status = "COMPLIANT" if nama_aktual == nama_harap else "DRIFT"
-    aktual = nama_aktual if status == "COMPLIANT" else f"diubah menjadi {nama_aktual}"
-    return "GS-04", f"VLAN {vid}", diharapkan, aktual, status
+    return {"code": "GS-03", "item": lo_name, "expected": expected, "actual": actual, "status": status}
 
 
-def pantau_perangkat(dev, kebijakan):
-    xyz = str(kebijakan["npm_xyz"])
-    ip_syslog = str(kebijakan["syslog_server"])
-    hasil = []
+def check_vlan(vlan_out, vlan_cfg):
+    vid = str(vlan_cfg["id"])
+    vname = vlan_cfg["name"]
+    expected = f"VLAN {vid} ({vname})"
+    m = re.search(rf"^{vid}\s+(\S+)", vlan_out, re.MULTILINE)
+    if not m:
+        actual, status = "missing", "DRIFT"
+    else:
+        found_name = m.group(1).strip()
+        if found_name == vname:
+            actual, status = found_name, "COMPLIANT"
+        else:
+            actual, status = f"renamed to {found_name}", "DRIFT"
+    return {"code": "GS-04", "item": f"VLAN {vid}", "expected": expected, "actual": actual, "status": status}
+
+
+def poll_device(dev, policy):
+    name = dev["name"]
+    xyz = str(policy["npm_xyz"])
+    nac_ip = policy["syslog_server"]
+    results = []
+
     try:
         with ConnectHandler(**dev["netmiko"]) as conn:
-            conn.enable()
             prompt = conn.find_prompt()
-            run_cfg = conn.send_command("show running-config")
-            hasil.append((dev["name"], *cek_hostname(prompt, dev["name"], xyz)))
-            hasil.append((dev["name"], *cek_syslog(run_cfg, ip_syslog)))
+            results.append({"device": name, **check_hostname(name, prompt, xyz)})
+
+            syslog_out = conn.send_command("show running-config | include logging host")
+            results.append({"device": name, **check_syslog(syslog_out, nac_ip)})
+
             if dev["role"] == "router":
-                hasil.append((dev["name"], *cek_loopback(conn, kebijakan["router_policy"]["loopback"])))
+                lo_cfg = policy["router_policy"]["loopback"]
+                lo_out = conn.send_command(f"show interfaces {lo_cfg['name']}")
+                results.append({"device": name, **check_loopback(lo_out, lo_cfg)})
             else:
-                hasil.append((dev["name"], *cek_vlan(conn, kebijakan["switch_policy"]["critical_vlan"])))
-        return dev["name"], True, hasil
-    except Exception as exc:
-        pesan_err = str(exc).splitlines()[0] if str(exc) else "tidak dapat dihubungi"
-        hasil.append((dev["name"], "SYS-00", "konektivitas", pesan_err, "UNREACHABLE"))
-        return dev["name"], False, hasil
+                vlan_cfg = policy["switch_policy"]["critical_vlan"]
+                vlan_out = conn.send_command(f"show vlan id {vlan_cfg['id']}")
+                results.append({"device": name, **check_vlan(vlan_out, vlan_cfg)})
+        return name, results, None
+    except Exception as e:
+        return name, None, str(e)
 
 
-def pantau_semua(daftar_perangkat, kebijakan):
-    jumlah_worker = min(7, max(1, len(daftar_perangkat)))
-    semua_hasil = []
-    peta_terjangkau = {}
-    with ThreadPoolExecutor(max_workers=jumlah_worker) as pool:
-        for nama_dev, terjangkau, res_dev in pool.map(lambda d: pantau_perangkat(d, kebijakan), daftar_perangkat):
-            peta_terjangkau[nama_dev] = terjangkau
-            semua_hasil.extend(res_dev)
-    return semua_hasil, peta_terjangkau
+def poll_all(devices, policy, max_workers=7):
+    t0 = time.time()
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        outputs = list(pool.map(lambda d: poll_device(d, policy), devices))
+    elapsed = time.time() - t0
+    return outputs, elapsed
 
 
-def jalankan_ansible(daftar_host, playbook=PLAYBOOK, timeout=300):
-    batas_host = ",".join(sorted(set(daftar_host)))
-    perintah = [
+# --- PART 2: AUTO-HEAL WITH ANSIBLE ---
+def run_ansible(hosts):
+    limit_str = ",".join(sorted(set(hosts)))
+    cmd = [
         "ansible-playbook",
-        "-i",
-        INVENTORY_FILE,
-        playbook,
-        "--limit",
-        batas_host,
+        "-i", INVENTORY_FILE,
+        PLAYBOOK,
+        "--limit", limit_str,
     ]
-    proses = subprocess.run(perintah, capture_output=True, text=True, timeout=timeout)
-    gabungan = proses.stdout + ("\n" + proses.stderr if proses.stderr else "")
-    ringkasan = gabungan.split("PLAY RECAP")[-1].strip() if "PLAY RECAP" in gabungan else gabungan.strip()
-    return proses.returncode, ringkasan, " ".join(perintah)
+    print(f"[AUTO-HEAL] running: {PLAYBOOK} --limit {limit_str}")
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+        recap = p.stdout.split("PLAY RECAP")[-1].strip() if "PLAY RECAP" in p.stdout else (p.stderr or p.stdout).strip()
+        return p.returncode, recap, limit_str
+    except subprocess.TimeoutExpired:
+        return -1, "TIMEOUT after 300s", limit_str
 
 
-def siapkan_csv(path_csv):
-    if not os.path.exists(path_csv):
-        with open(path_csv, "w", newline="", encoding="utf-8") as f:
-            penulis = csv.writer(f)
-            penulis.writerow(["timestamp", "cycle", "device", "code", "item", "expected", "actual", "status", "action"])
+def append_report(report_file, text):
+    with open(report_file, "a") as f:
+        f.write(text + "\n")
 
 
-def tambah_csv(path_csv, baris_data):
-    with open(path_csv, "a", newline="", encoding="utf-8") as f:
-        penulis = csv.writer(f)
-        penulis.writerows(baris_data)
-
-
-def tambah_laporan(path_laporan, teks):
-    with open(path_laporan, "a", encoding="utf-8") as f:
-        f.write(teks + "\n")
+def init_csv(csv_file):
+    if not os.path.exists(csv_file):
+        with open(csv_file, "w", newline="") as f:
+            writer = csv.writer(f)
+            writer.writerow(["timestamp", "cycle", "device", "code", "item", "expected", "actual", "status", "action"])
 
 
 def main():
-    kebijakan = muat_yaml(STATE_FILE)
-    data_inv = muat_yaml(INVENTORY_FILE)
-    daftar_perangkat = uraikan_inventaris(data_inv)
+    policy = load_yaml(DESIRED_FILE)
+    inv_data = load_yaml(INVENTORY_FILE)
+    devices = parse_inventory(inv_data)
 
-    xyz = str(kebijakan["npm_xyz"])
-    interval_poll = int(kebijakan.get("guardian", {}).get("poll_interval", 15))
-    maks_percobaan = int(kebijakan.get("guardian", {}).get("max_heal_attempts", 3))
+    xyz = str(policy["npm_xyz"])
+    interval = int(policy["guardian"]["poll_interval"])
+    max_attempts = int(policy["guardian"]["max_heal_attempts"])
+    csv_file = f"monitoring_log_{xyz}.csv"
+    report_file = f"incident_report_{xyz}.md"
 
-    path_csv = f"monitoring_log_{xyz}.csv"
-    path_laporan = f"incident_report_{xyz}.md"
-    siapkan_csv(path_csv)
+    init_csv(csv_file)
+    dev_names = ", ".join(d["name"] for d in devices)
+    print(f"[GUARDIAN-{xyz}] monitoring {dev_names} every {interval}s (max heal: {max_attempts})")
 
-    nama_semua = ", ".join(d["name"] for d in daftar_perangkat)
-    print(f"[GUARDIAN-{xyz}] memantau {nama_semua} setiap {interval_poll} detik")
+    cycle = 0
+    incident_open = False
+    incident_id = 0
+    incident_start = None
+    heal_attempts = 0
+    escalated_reported = False
+    prev_drifted_keys = set()
 
-    siklus = 0
-    insiden = None
-    nomor_insiden = 0
-    kunci_drift_sebelumnya = set()
+    try:
+        while True:
+            cycle += 1
+            now_dt = datetime.now()
+            ts_str = now_dt.strftime("%Y-%m-%d %H:%M:%S")
+            print(f"\n[{ts_str}] === cycle {cycle} ===")
 
-    while True:
-        siklus += 1
-        waktu = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        waktu_mulai = time.monotonic()
-        hasil, peta_terjangkau = pantau_semua(daftar_perangkat, kebijakan)
-        durasi_poll = time.monotonic() - waktu_mulai
+            outputs, elapsed = poll_all(devices, policy, max_workers=7)
 
-        print(f"[{waktu}] siklus {siklus}")
-        for nama_dev, kode, item, diharapkan, aktual, status in hasil:
-            if status == "COMPLIANT":
-                print(f"  [OK] {nama_dev} {kode} {item}")
-            elif status == "DRIFT":
-                print(f"  [DRIFT] {nama_dev} {kode} {item}: diharapkan {diharapkan}, aktual {aktual}")
-            else:
-                print(f"  [UNREACHABLE] {nama_dev} {kode} {item}: {aktual}")
-        print(f"  memantau {len(daftar_perangkat)} perangkat dalam {durasi_poll:.1f} detik")
+            all_checks = []
+            drifted_rows = []
+            unreachable_devs = []
 
-        baris_drift = [r for r in hasil if r[5] == "DRIFT"]
-        host_drift = sorted({r[0] for r in baris_drift if peta_terjangkau.get(r[0], False)})
-        kunci_drift_kini = {(r[0], r[1], r[2]) for r in baris_drift}
-        ada_unreachable = any(not v for v in peta_terjangkau.values())
+            for dev_name, res, err in outputs:
+                if err:
+                    unreachable_devs.append(dev_name)
+                    print(f"[UNREACHABLE] {dev_name}: {err}")
+                    all_checks.append({
+                        "device": dev_name, "code": "CONN", "item": "ssh",
+                        "expected": "reachable", "actual": "UNREACHABLE",
+                        "status": "UNREACHABLE", "action": "NONE",
+                    })
+                    continue
 
-        aksi_baris = {}
-        if baris_drift:
-            if insiden is None:
-                nomor_insiden += 1
-                insiden = {
-                    "id": nomor_insiden,
-                    "waktu_mulai_str": waktu,
-                    "waktu_mulai_mono": waktu_mulai,
-                    "percobaan": 0,
-                    "eskalasi_dicatat": False,
-                }
-                baris_tabel = [
-                    f"## Insiden #{insiden['id']} terdeteksi pada {waktu}",
-                    "| Perangkat | Kode | Item | Diharapkan | Aktual |",
-                    "|---|---|---|---|---|",
-                ]
-                for nama_dev, kode, item, diharapkan, aktual, _ in baris_drift:
-                    baris_tabel.append(f"| {nama_dev} | {kode} | {item} | {diharapkan} | {aktual} |")
-                tambah_laporan(path_laporan, "\n".join(baris_tabel))
+                for r in res:
+                    r["action"] = "NONE"
+                    all_checks.append(r)
+                    if r["status"] == "COMPLIANT":
+                        print(f"[OK]    {r['device']:<5} {r['code']} {r['item']}")
+                    else:
+                        print(f"[DRIFT] {r['device']:<5} {r['code']} {r['item']}: expected {r['expected']}, actual {r['actual']}")
+                        drifted_rows.append(r)
 
-            if insiden["percobaan"] < maks_percobaan:
-                insiden["percobaan"] += 1
-                ke = insiden["percobaan"]
-                if host_drift:
-                    print(f"  [AUTO-HEAL] percobaan {ke}/{maks_percobaan}: {PLAYBOOK} --limit {','.join(host_drift)}")
-                    rc, ringkasan, cmd_lengkap = jalankan_ansible(host_drift, playbook=PLAYBOOK)
-                    tambah_laporan(
-                        path_laporan,
-                        f"### Percobaan remediasi {ke}\nPerintah: `{cmd_lengkap}` (exit {rc})\n```text\n{ringkasan}\n```",
+            print(f"polled {len(devices)} devices in {elapsed:.1f}s")
+
+            # --- LOGIKA KEPUTUSAN PART 2 ---
+            if drifted_rows:
+                drifted_devices = sorted(set(r["device"] for r in drifted_rows))
+                prev_drifted_keys.update((r["device"], r["code"]) for r in drifted_rows)
+
+                if not incident_open:
+                    incident_open = True
+                    incident_id += 1
+                    incident_start = time.time()
+                    heal_attempts = 0
+                    escalated_reported = False
+
+                    header = [
+                        f"\n## Incident #{incident_id} detected {ts_str}",
+                        "| Device | Code | Item | Actual |",
+                        "| :--- | :--- | :--- | :--- |",
+                    ]
+                    for dr in drifted_rows:
+                        header.append(f"| {dr['device']} | {dr['code']} | {dr['item']} | {dr['actual']} |")
+                    append_report(report_file, "\n".join(header))
+
+                if heal_attempts < max_attempts:
+                    heal_attempts += 1
+                    print(f"[AUTO-HEAL] attempt {heal_attempts}/{max_attempts}: {PLAYBOOK} --limit {','.join(drifted_devices)}")
+                    rc, recap, limit_str = run_ansible(drifted_devices)
+                    print(f"PLAY RECAP\n{recap}\n(exit code: {rc})")
+                    append_report(
+                        report_file,
+                        f"\n### Remediation attempt {heal_attempts}\n`--limit {limit_str}` exit {rc}\n```\n{recap}\n```"
                     )
-                for idx, r in enumerate(hasil):
-                    aksi_baris[idx] = "TRIGGER_ANSIBLE" if r[5] == "DRIFT" else "NONE"
-            else:
-                print("  [ESCALATE] batas penyembuhan otomatis tercapai, menunggu penanganan manual")
-                if not insiden["eskalasi_dicatat"]:
-                    insiden["eskalasi_dicatat"] = True
-                    tambah_laporan(
-                        path_laporan,
-                        f"### Eskalasi ({waktu})\nMasih mengalami drift setelah {maks_percobaan} percobaan remediasi.",
-                    )
-                for idx in range(len(hasil)):
-                    aksi_baris[idx] = "ESCALATE_HUMAN"
+                    for dr in drifted_rows:
+                        dr["action"] = "TRIGGER_ANSIBLE"
+                else:
+                    print("[ESCALATE] auto-heal limit reached, waiting for a human")
+                    if not escalated_reported:
+                        escalated_reported = True
+                        append_report(
+                            report_file,
+                            f"\n### Escalation ({ts_str})\nStill drifting after {max_attempts} remediation attempts."
+                        )
+                    for dr in drifted_rows:
+                        dr["action"] = "ESCALATE_HUMAN"
 
-            kunci_drift_sebelumnya = kunci_drift_kini
-        else:
-            if insiden is not None and not ada_unreachable:
-                ttr = int(round(time.monotonic() - insiden["waktu_mulai_mono"]))
-                print(f"  [RECOVERED] insiden #{insiden['id']} ditutup, waktu pemulihan (time to recover) {ttr} detik")
-                tambah_laporan(
-                    path_laporan,
-                    f"### Terverifikasi pulih ({waktu})\nTime to recover: {ttr} detik setelah {insiden['percobaan']} percobaan.\n",
+            elif incident_open and not unreachable_devs:
+                ttr = round(time.time() - incident_start)
+                print(f"[RECOVERED] incident #{incident_id} closed, time to recover {ttr}s")
+                append_report(
+                    report_file,
+                    f"\n### Verified recovered ({now_dt.strftime('%H:%M:%S')})\nTime to recover: {ttr} s after {heal_attempts} attempt(s)."
                 )
-                for idx, r in enumerate(hasil):
-                    kunci = (r[0], r[1], r[2])
-                    aksi_baris[idx] = "VERIFIED_RECOVERED" if kunci in kunci_drift_sebelumnya else "NONE"
-                insiden = None
-                kunci_drift_sebelumnya = set()
-            else:
-                for idx in range(len(hasil)):
-                    aksi_baris[idx] = "NONE"
+                for row in all_checks:
+                    if (row["device"], row["code"]) in prev_drifted_keys:
+                        row["action"] = "VERIFIED_RECOVERED"
+                incident_open = False
+                prev_drifted_keys.clear()
 
-        batch_csv = []
-        for idx, (nama_dev, kode, item, diharapkan, aktual, status) in enumerate(hasil):
-            batch_csv.append([waktu, siklus, nama_dev, kode, item, diharapkan, aktual, status, aksi_baris.get(idx, "NONE")])
-        tambah_csv(path_csv, batch_csv)
+            # --- TULIS CSV ---
+            with open(csv_file, "a", newline="") as f:
+                writer = csv.writer(f)
+                for r in all_checks:
+                    writer.writerow([
+                        ts_str, cycle, r["device"], r["code"],
+                        r["item"], r["expected"], r["actual"], r["status"], r["action"]
+                    ])
 
-        time.sleep(interval_poll)
+            time.sleep(interval)
+
+    except KeyboardInterrupt:
+        print("\n[GUARDIAN] Dihentikan oleh pengguna.")
 
 
 if __name__ == "__main__":
